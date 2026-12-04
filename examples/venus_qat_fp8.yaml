@@ -1,0 +1,55 @@
+# Venus config example: ModelOpt FP8 Quantization-Aware Training (QAT) with SGLang QDQ weight sync.
+# Current ModelOpt online QAT constraints: TP=PP=CP=EP=1, rollout_num_gpus_per_engine=1, Qwen3 / Qwen3.5.
+#   python3 -m venus.config validate examples/venus_qat_fp8.yaml
+
+task:
+  dataset:
+    path: /data/prompts.jsonl
+  sampling:
+    max_response_len: 1024
+    temperature: 1.0
+  reward:
+    type: math
+
+models:
+  actor:
+    checkpoint: /models/Qwen3-4B
+  teacher:
+    checkpoint: /models/Qwen3-4B
+
+runtime:
+  working_dir: .
+
+algorithm:
+  mode: sync
+  rollout:
+    batch_size: 8
+    n_samples_per_prompt: 4
+    num_rollout: 20
+  update:
+    global_batch_size: 32
+  optimizer:
+    lr: 5.0e-7
+  advantage:
+    estimator: grpo
+  train_backend:
+    tp: 1
+    pp: 1
+    cp: 1
+  arguments:
+    qat-format: fp8
+    qat-calibration-data: /data/calib.jsonl
+    qat-calibration-samples: 16
+    qat-kl-coef: 0.5
+    response-only-logits: true
+    sglang-disable-cuda-graph: true
+
+deployment:
+  output_dir: ./out/qat-fp8-demo
+  resources:
+    num_nodes: 1
+    gpus_per_node: 1
+  insight:
+    enabled: true
+    run_name: qwen3-4b-fp8-qat
+    live_interval: 5.0
