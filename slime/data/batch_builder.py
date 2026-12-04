@@ -440,6 +440,14 @@ class BatchBuilder:
         if samples[0].metadata is not None:
             train_data["source_names"] = [get_source(sample) for sample in samples]
 
+        # Collect strategy-declared OPD signals (such as teacher top-k tensors and
+        # per-sample auxiliary fields) into the converted batch so DP partitioning
+        # forwards them alongside standard rollout fields.
+        if getattr(self.args, "use_opd", False):
+            from venus.opd.strategy import opd_train_data
+
+            train_data.update(opd_train_data(self.args, samples))
+
         return train_data
 
     def split_by_dp(self, data):
@@ -480,9 +488,20 @@ class BatchBuilder:
             "rollout_top_p_log_probs",
             "rollout_routed_experts",
             "source_names",
+            "metadata",
             "prompt",
             "teacher_log_probs",
         ]
+        # Partition strategy-declared OPD fields and offline teacher-KD top-k tensors
+        # per DP rank so training actors receive aligned distillation payloads.
+        if getattr(self.args, "use_opd", False) or (
+            getattr(self.args, "custom_loss_function_path", None) == "venus.opd.recipes.teacher_kd.forward_kl_loss"
+        ):
+            from venus.opd.hooks import opd_extra_batch_keys
+
+            for key in opd_extra_batch_keys(self.args):
+                if key not in fields:
+                    fields.append(key)
         if transport == "straw":
             from straw.protocol import digest
 

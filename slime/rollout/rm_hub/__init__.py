@@ -73,6 +73,14 @@ async def async_rm(args, sample: Sample, **kwargs):
     # This function is intended for remote or time-consuming reward model evaluation.
     # Implement the actual logic as needed.
     if rm_type == "remote_rm":
+        # Wrap remote RM calls to record paired reward_start/reward_end latency spans
+        # on the rollout timeline when --use-insight is enabled.
+        if getattr(args, "use_insight", False):
+            from venus_insight.integrations.slime import traced_rm
+
+            return await traced_rm(
+                args, sample, lambda: remote_rm(args, sample), server_url=getattr(args, "rm_url", None)
+            )
         return await remote_rm(args, sample)
     elif rm_type == "deepscaler":
         return get_deepscaler_rule_based_reward(response, label)

@@ -287,3 +287,9 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_t
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     logging_utils.log(args, log_dict, step_key="rollout/step")
+    # Persist per-sample prompts, responses, rewards, and token counts to the Insight
+    # collector when --use-insight is enabled.
+    if getattr(args, "use_insight", False):
+        from venus_insight.integrations.slime import log_rollout_samples
+
+        log_rollout_samples(args, samples, rollout_id=rollout_id, trainer_step=step)

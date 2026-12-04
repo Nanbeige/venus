@@ -36,7 +36,9 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
     non-TP/duplicated/TP-size-1→param.data.
     Uses expert-TP for ".experts.", else regular-TP. linear_fc1 rechunked (GLU), linear_fc2 dim fix.
     """
-    if "expert_bias" in name:
+    # Quantizer amax/scale buffers are replicated across TP ranks (like expert_bias)
+    # and lack the ``tensor_model_parallel`` attribute, so return them directly.
+    if "expert_bias" in name or "_quantizer." in name:
         return param
 
     assert hasattr(param, "tensor_model_parallel"), f"{name} does not have tensor_model_parallel attribute"
@@ -83,7 +85,8 @@ def all_gather_params_async(
 
     for info, param in param_infos_and_params:
         # Prepare async all_gather
-        if "expert_bias" in info.name:
+        # Quantizer scale buffers are replicated across TP ranks and skip async TP all-gather.
+        if "expert_bias" in info.name or "_quantizer." in info.name:
             gather_tasks.append((info, param, None, None, None))
         elif not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
             gather_tasks.append((info, param.data, None, None, None))
@@ -200,7 +203,11 @@ def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) 
         # treat expert bias as normal parameters
         for name, buffer in model_module.named_buffers():
             # TODO shall we handle (almost) all buffers
-            if "expert_bias" not in name:
+            # Expose QAT quantizer scale buffers alongside parameters during FP8/NVFP4 weight
+            # sync so serving engines receive the updated calibrated scales each step.
+            if "expert_bias" not in name and not (
+                getattr(args, "qat_format", None) in ("nvfp4", "fp8") and "_quantizer." in name
+            ):
                 continue
             # for model without ddp wrap
             if not name.startswith("module.module."):

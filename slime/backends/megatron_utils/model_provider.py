@@ -317,7 +317,14 @@ def get_model_provider_func(args, role="actor"):
         from .transformer_engine import install_transformer_engine_extensions
 
         install_transformer_engine_extensions()
-    return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args)
+    provider = wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args)
+    # Wrap the actor model provider to insert FP8/NVFP4 fake-quantization modules into
+    # linear layers before optimizer parameter groups are constructed.
+    if getattr(args, "qat_format", None) in ("nvfp4", "fp8") and role == "actor":
+        from venus.qat.model_provider import wrap_model_provider
+
+        provider = wrap_model_provider(provider, args)
+    return provider
 
 
 def freeze_model_params(model: GPTModel, args: argparse.Namespace):

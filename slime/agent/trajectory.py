@@ -13,7 +13,8 @@ import dataclasses
 import enum
 import logging
 import math
-from collections.abc import Iterator
+from array import array
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import torch
@@ -37,13 +38,69 @@ REPLAY_FIELDS = (
 # ===========================================================================
 
 
+def _unpickle_compact_int_array(raw: bytes) -> _CompactIntArray:
+    arr = _CompactIntArray()
+    arr.frombytes(raw)
+    return arr
+
+
+# Every turn snapshots the full prompt token history; storing prompt_ids as a Python
+# list[int] costs ~28 bytes per token object plus pointer overhead. Wrapping array('i')
+# cuts memory by ~7x while implementing Sequence[int] with list equality, concatenation,
+# and pickling; callers requiring json.dumps should convert explicitly via list(...).
+class _CompactIntArray(array):
+    """Compact int32 ``array('i')`` implementing ``Sequence[int]`` with list equality,
+    concatenation, and pickling (convert via ``list(...)`` for ``json.dumps``)."""
+
+    def __new__(cls, values: Sequence[int] = ()):
+        return super().__new__(cls, "i", values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, list):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other, strict=True))
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+    def __add__(self, other: Any):
+        if isinstance(other, list):
+            return self.tolist() + other
+        return super().__add__(other)
+
+    def __radd__(self, other: Any):
+        if isinstance(other, list):
+            return other + self.tolist()
+        return NotImplemented
+
+    def __getitem__(self, key):
+        res = super().__getitem__(key)
+        if isinstance(key, slice):
+            return _CompactIntArray(res)
+        return res
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _CompactIntArray:
+        return _CompactIntArray(self)
+
+    def __reduce_ex__(self, protocol: int):
+        return (_unpickle_compact_int_array, (self.tobytes(),))
+
+
+Sequence.register(_CompactIntArray)
+
+
 @dataclasses.dataclass(frozen=True)
 class TurnRecord:
     """One sglang ``/generate`` snapshot: the contract between an adapter and the
     manager. Adapters build it from a turn's prompt/output token ids; ``record_turn``
-    consumes it."""
+    consumes it.
 
-    prompt_ids: list[int]
+    ``prompt_ids`` is stored as compact ``array('i')`` to avoid holding full-history
+    Python int lists across every turn.
+    """
+
+    prompt_ids: Sequence[int]
     output_ids: list[int]
     finish_reason: str
     output_log_probs: list[float] = dataclasses.field(default_factory=list)
@@ -52,6 +109,13 @@ class TurnRecord:
     weight_versions: list[str] = dataclasses.field(default_factory=list)
     spec_info: Sample.SpecInfo = dataclasses.field(default_factory=Sample.SpecInfo)
     prefix_cache_info: Sample.PrefixCacheInfo = dataclasses.field(default_factory=Sample.PrefixCacheInfo)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.prompt_ids, _CompactIntArray):
+            try:
+                object.__setattr__(self, "prompt_ids", _CompactIntArray(self.prompt_ids))
+            except (TypeError, OverflowError):
+                pass
 
 
 # ===========================================================================
@@ -129,12 +193,20 @@ class MessageNode:
 # ===========================================================================
 
 
-def _common_prefix_len(a: list[int], b: list[int], chunk: int = 4096) -> int:
+def _as_list(values: Sequence[int]) -> Sequence[int]:
+    return values.tolist() if isinstance(values, array) else values
+
+
+def _common_prefix_len(a: Sequence[int], b: Sequence[int], chunk: int = 4096) -> int:
     limit = min(len(a), len(b))
     matched = 0
+    mixed = type(a) is not type(b)
     while matched < limit:
         chunk_end = min(matched + chunk, limit)
-        if a[matched:chunk_end] == b[matched:chunk_end]:
+        left, right = a[matched:chunk_end], b[matched:chunk_end]
+        if mixed:
+            left, right = _as_list(left), _as_list(right)
+        if left == right:
             matched = chunk_end
         else:
             while matched < chunk_end and a[matched] == b[matched]:
@@ -290,7 +362,7 @@ class _SampleBuilder:
                 )
                 self.replay[key] = torch.cat((value, padding, incoming[key]))
 
-    def _align_to_prompt(self, prompt_ids: list[int]) -> None:
+    def _align_to_prompt(self, prompt_ids: Sequence[int]) -> None:
         """Heal REALIGN drift by overwriting the most-recent response span with
         ``prompt_ids`` as loss_mask=0: the drifted tokens carry no signal, and re-appending
         from the prompt keeps the builder contiguous. Earlier turns are untouched."""
@@ -446,6 +518,15 @@ class TrajectoryManager:
         self._turn_count.pop(sid, None)
 
     # -------------------- internals ----------------------------------------
+
+    # Expose root-to-leaf node chains for a session so downstream exporters can project
+    # branched trajectories without accessing private tree storage directly.
+    def iter_branch_chains(self, sid: str) -> list[list[MessageNode]]:
+        """Return the root-to-leaf ``MessageNode`` chain for each non-empty branch of ``sid``."""
+        root = self._trees.get(sid)
+        if root is None:
+            return []
+        return [leaf.path_from_root() for leaf in root.leaves() if not leaf.is_root]
 
     def _find_mount_point(self, root: MessageNode, messages: list[dict[str, Any]]) -> tuple[MessageNode, int]:
         """Walk down the tree matching each message by role and dict equality (==),

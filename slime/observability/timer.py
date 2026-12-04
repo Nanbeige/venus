@@ -1,4 +1,5 @@
 import logging
+import sys
 from contextlib import contextmanager
 from functools import wraps
 from time import time
@@ -25,9 +26,17 @@ class Timer(metaclass=SingletonMeta):
 
     def end(self, name):
         assert name in self.start_time, f"Timer {name} not started."
-        elapsed_time = time() - self.start_time[name]
+        t0 = self.start_time[name]
+        t1 = time()
+        elapsed_time = t1 - t0
         self.add(name, elapsed_time)
         del self.start_time[name]
+        # Check sys.modules instead of importing so timer.end() stays zero-overhead when
+        # Insight is unused, while emitting [t0, t1] phase spans to the timeline when active.
+        if (insight := sys.modules.get("venus_insight.integrations.slime.runtime")) is not None:
+            insight.log_phase(
+                name, t0, t1, rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else None
+            )
         if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
             logger.info(f"Timer {name} end (elapsed: {elapsed_time:.1f}s)")
 

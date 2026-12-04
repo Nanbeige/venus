@@ -164,15 +164,22 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             # The master parameters are rebuilt from the saved model. There are
             # no Adam moments to load, and Megatron must skip its optimizer keys.
             args.no_load_optim = True
-        result = _load_checkpoint_megatron(
-            ddp_model=ddp_model,
-            optimizer=optimizer,
-            opt_param_scheduler=opt_param_scheduler,
-            checkpointing_context=checkpointing_context,
-            skip_load_to_model_and_opt=False,
-            # Megatron ae76c60e6 only restores optimizer / scheduler / data progress on request.
-            **({"restore_training_state": optimizer is not None} if _load_supports_restore_training_state() else {}),
-        )
+        # Restore checkpoint tensors under no_grad so in-place copies into trainable
+        # parameters and QAT quantizer buffers do not trigger autograd leaf-mutation errors.
+        with torch.no_grad():
+            result = _load_checkpoint_megatron(
+                ddp_model=ddp_model,
+                optimizer=optimizer,
+                opt_param_scheduler=opt_param_scheduler,
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=False,
+                # Megatron ae76c60e6 only restores optimizer / scheduler / data progress on request.
+                **(
+                    {"restore_training_state": optimizer is not None}
+                    if _load_supports_restore_training_state()
+                    else {}
+                ),
+            )
         if getattr(args, "ckpt_step", None) is not None and not args.finetune and result[0] != args.ckpt_step:
             raise ValueError(
                 f"Model loaded step {result[0]}, but checkpoint restoration requires step {args.ckpt_step}. "

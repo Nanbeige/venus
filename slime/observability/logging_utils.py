@@ -1,4 +1,5 @@
 import logging
+import sys
 
 import wandb
 
@@ -29,9 +30,18 @@ def init_tracking(args, primary: bool = True, **kwargs):
         wandb_utils.init_wandb_primary(args, **kwargs)
     else:
         wandb_utils.init_wandb_secondary(args, **kwargs)
+    # Lazily initialize the optional Insight collector only when --use-insight is set,
+    # keeping zero import and zero runtime overhead when disabled.
+    if getattr(args, "use_insight", False):
+        from venus_insight.integrations.slime import init_insight
+
+        init_insight(args, primary=primary, **kwargs)
 
 
 def finish_tracking(args):
+    # Flush and close the Insight collector only if its runtime module was loaded in this process.
+    if (insight := sys.modules.get("venus_insight.integrations.slime.runtime")) is not None:
+        insight.finish_insight(args)
     if not args.use_wandb:
         return
     try:
@@ -49,3 +59,9 @@ def log(args, metrics, step_key: str):
     if args.use_tensorboard:
         metrics_except_step = {k: v for k, v in metrics.items() if k != step_key}
         _TensorboardAdapter(args).log(data=metrics_except_step, step=metrics[step_key])
+
+    # Mirror scalar training/rollout metrics to the Insight Parquet collector when enabled.
+    if getattr(args, "use_insight", False):
+        from venus_insight.integrations.slime import log_metrics
+
+        log_metrics(args, metrics, step_key=step_key)

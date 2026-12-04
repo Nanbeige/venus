@@ -17,6 +17,10 @@ from .qwen3moe import convert_qwen3moe_to_hf
 
 # TODO optimize code details
 def convert_to_hf(args, model_name, name, param, quantization_config=None, transform_ue8m0=True):
+    # Skip QAT quantizer buffers during standard Megatron->HF weight name conversion;
+    # calibrated scales are attached later by the QDQ weight-sync processor.
+    if "_quantizer." in name:
+        return []
     # MCore 0.19 renamed the live MTP module; its checkpoint keys still use
     # transformer_layer. Keep model-specific mapping and quantization consistent.
     name = name.replace(".mtp_model_layer.", ".transformer_layer.")

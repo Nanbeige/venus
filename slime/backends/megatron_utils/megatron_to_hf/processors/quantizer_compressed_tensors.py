@@ -233,6 +233,10 @@ def if_quant(name, patterns):
 
 
 def pack_layer(weight, group_size, sym=True):
+    # Reject FP16 inputs early: fake_int4_quant_cuda is validated on BF16 weights and
+    # silently packing Half tensors can produce numerical mismatch against training.
+    if weight.dtype == torch.float16:
+        raise NotImplementedError("INT4 CUDA export does not support FP16 (Half); use the validated BF16 weight path")
     w, scale, zp = fake_int4_quant_cuda.fake_int4_quant_cuda(weight, (1, group_size), sym)
     w = w.view(weight.shape[0], 1, weight.shape[1] // group_size, group_size)
     scale = scale.view(weight.shape[0], 1, weight.shape[1] // group_size, 1)
@@ -266,7 +270,26 @@ def pack_layer(weight, group_size, sym=True):
 
 
 def quantize_params_compressed_tensors(converted_named_params, quantization_config):
-    w_cfg = quantization_config["config_groups"]["group_0"]["weights"]
+    # Validate that the compressed-tensors config specifies a single INT4 group before
+    # packing so mixed-precision or misconfigured specs fail fast with a clear error.
+    groups = quantization_config["config_groups"]
+    if set(groups) != {"group_0"}:
+        raise ValueError(
+            "compressed-tensors weight export supports one INT4 group named "
+            f"'group_0'; requested groups={list(groups)!r}. Mixed groups require "
+            "a precision-specific exporter."
+        )
+    w_cfg = groups["group_0"]["weights"]
+    # This exporter calls the INT4-only CUDA quantizer and packs four-bit codes.
+    # Refuse unsupported or unspecified precision before touching any tensors.
+    num_bits = w_cfg.get("num_bits")
+    quant_type = w_cfg.get("type", "int")
+    if type(num_bits) is not int or num_bits != 4 or quant_type != "int":
+        raise ValueError(
+            "compressed-tensors weight export supports only INT4 "
+            f"(num_bits=4, type='int'); requested num_bits={num_bits!r}, "
+            f"type={quant_type!r}. Use a precision-specific exporter."
+        )
     group_size = w_cfg["group_size"]
     is_symmetric = w_cfg["symmetric"]
     ignore_rules = quantization_config.get("ignore", [])
@@ -278,7 +301,11 @@ def quantize_params_compressed_tensors(converted_named_params, quantization_conf
             (r.startswith("re:") and re.match(r[3:], name)) or r == name or name.startswith(r) for r in ignore_rules
         )
 
-        if is_ignored or not name.endswith(".weight") or param.dim() < 2:
+        # HF token embeddings are not Linear targets. Keep their original
+        # name and BF16 value so dummy/offloaded serving engines receive them.
+        linear_targets = groups["group_0"].get("targets") == ["Linear"]
+        is_token_embedding = linear_targets and name.endswith(".embed_tokens.weight")
+        if is_ignored or is_token_embedding or not name.endswith(".weight") or param.dim() < 2:
             results.append((name, param))
             continue
 

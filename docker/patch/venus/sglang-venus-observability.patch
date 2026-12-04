@@ -1,0 +1,249 @@
+diff --git a/python/sglang/srt/managers/scheduler_components/output_streamer.py b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+index bcd558ac7..cf8bfe708 100644
+--- a/python/sglang/srt/managers/scheduler_components/output_streamer.py
++++ b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+@@ -205,8 +205,9 @@ class SchedulerOutputStreamer:
+                 acc.customized_info[key] = values
+ 
+         # Send to detokenizer
++        ps = get_parallel()
+         payload = acc.to_payload(
+-            dp_rank=get_parallel().dp_rank,
++            dp_rank=ps.dp_rank if ps.dp_rank is not None else ps.attn_dp_rank,
+             is_idle_batch=is_idle_batch,
+         )
+         if payload is not None:
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4c702e833..1a089c900 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2494,8 +2494,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     if isinstance(val, torch.Tensor):
+                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                     meta_info["indexer_topk"] = val
+-            if getattr(recv_obj, "dp_ranks", None):
+-                meta_info["dp_rank"] = recv_obj.dp_ranks[i]
++            dp_ranks = getattr(recv_obj, "dp_ranks", None)
++            if dp_ranks is not None and dp_ranks[i] is not None:
++                meta_info["dp_rank"] = dp_ranks[i]
+ 
+             state.finished = recv_obj.finished_reasons[i] is not None
+ 
+@@ -2622,6 +2623,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 )
+                 state.time_stats.set_finished_time(span_attrs=span_attrs)
+                 meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
++                time_to_first_token = (
++                    state.time_stats.get_first_token_latency_if_available()
++                )
++                if time_to_first_token is not None:
++                    meta_info["time_to_first_token"] = time_to_first_token
+ 
+                 if get_spec().speculative_algorithm:
+                     self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
+diff --git a/python/sglang/srt/observability/req_time_stats.py b/python/sglang/srt/observability/req_time_stats.py
+index 217429f8d..bf0800602 100644
+--- a/python/sglang/srt/observability/req_time_stats.py
++++ b/python/sglang/srt/observability/req_time_stats.py
+@@ -482,6 +482,12 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
+     def get_first_token_latency(self):
+         return self.first_token_time - self.created_time
+ 
++    def get_first_token_latency_if_available(self):
++        """Return measured TTFT in seconds, or None before the first output."""
++        if self.created_time <= 0.0 or self.first_token_time <= 0.0:
++            return None
++        return self.get_first_token_latency()
++
+     def get_e2e_latency(self):
+         return self.finished_time - self.created_time
+ 
+diff --git a/sgl-model-gateway/src/core/worker_registry.rs b/sgl-model-gateway/src/core/worker_registry.rs
+index c23dd8719..93265c935 100644
+--- a/sgl-model-gateway/src/core/worker_registry.rs
++++ b/sgl-model-gateway/src/core/worker_registry.rs
+@@ -302,6 +302,16 @@ impl WorkerRegistry {
+         self.url_to_id.entry(url.to_string()).or_default().clone()
+     }
+ 
++    /// Look up the stable registry ID for an already-known worker URL.
++    ///
++    /// Unlike [`Self::reserve_id_for_url`], this never creates an identity for
++    /// an unknown URL. Callers that report routing provenance can therefore
++    /// omit the ID when the registry has no authoritative mapping instead of
++    /// fabricating one while formatting a response.
++    pub fn get_id_by_url(&self, url: &str) -> Option<WorkerId> {
++        self.url_to_id.get(url).map(|id| id.clone())
++    }
++
+     /// Best-effort lookup of the URL for a given worker ID.
+     pub fn get_url_by_id(&self, worker_id: &WorkerId) -> Option<String> {
+         if let Some(worker) = self.get(worker_id) {
+@@ -758,6 +768,11 @@ mod tests {
+ 
+         assert!(registry.get(&worker_id).is_some());
+         assert!(registry.get_by_url("http://worker1:8080").is_some());
++        assert_eq!(
++            registry.get_id_by_url("http://worker1:8080"),
++            Some(worker_id.clone())
++        );
++        assert_eq!(registry.get_id_by_url("http://unknown:8080"), None);
+         assert_eq!(registry.get_by_model("llama-3-8b").len(), 1);
+         assert_eq!(registry.get_by_type(&WorkerType::Regular).len(), 1);
+         assert_eq!(registry.get_by_connection(&ConnectionMode::Http).len(), 1);
+diff --git a/sgl-model-gateway/src/routers/http/router.rs b/sgl-model-gateway/src/routers/http/router.rs
+index 029c9d1a0..8ba592abe 100644
+--- a/sgl-model-gateway/src/routers/http/router.rs
++++ b/sgl-model-gateway/src/routers/http/router.rs
+@@ -53,6 +53,9 @@ pub struct Router {
+     retry_config: RetryConfig,
+ }
+ 
++const HEADER_X_SMG_WORKER_ID: &str = "x-smg-worker-id";
++const HEADER_X_SMG_WORKER_URL: &str = "x-smg-worker-url";
++
+ impl std::fmt::Debug for Router {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("Router")
+@@ -307,10 +310,23 @@ impl Router {
+         inject_trace_context_http(&mut headers_with_trace);
+         let headers = Some(&headers_with_trace);
+ 
+-        let response = self
++        let mut response = self
+             .send_typed_request(headers, typed_req, route, &worker, is_stream, load_guard)
+             .await;
+ 
++        // Bind provenance to the response produced by this exact attempt. The
++        // retry executor may select a different worker on its next attempt, so
++        // attaching this after the retry loop would risk reporting stale
++        // routing identity. Streaming and buffered responses both have their
++        // final headers available here before the body is returned.
++        if response.status().is_success() {
++            Self::attach_worker_identity(
++                &mut response,
++                worker.url(),
++                self.worker_registry.get_id_by_url(worker.url()).as_ref(),
++            );
++        }
++
+         events::RequestReceivedEvent {}.emit();
+ 
+         let status = response.status();
+@@ -336,6 +352,25 @@ impl Router {
+         response
+     }
+ 
++    fn attach_worker_identity(
++        response: &mut Response,
++        worker_url: &str,
++        worker_id: Option<&crate::core::worker_registry::WorkerId>,
++    ) {
++        // HeaderValue rejects control characters/non-HTTP-safe bytes. Omit an
++        // invalid value rather than rewriting it into a different identity.
++        if let Ok(value) = HeaderValue::from_str(worker_url) {
++            response
++                .headers_mut()
++                .insert(HEADER_X_SMG_WORKER_URL, value);
++        }
++        if let Some(worker_id) = worker_id {
++            if let Ok(value) = HeaderValue::from_str(worker_id.as_str()) {
++                response.headers_mut().insert(HEADER_X_SMG_WORKER_ID, value);
++            }
++        }
++    }
++
+     // Helper: return base worker URL (strips DP suffix when enabled)
+     fn worker_base_url(&self, worker_url: &str) -> String {
+         if self.dp_aware {
+@@ -654,7 +689,7 @@ impl Router {
+         req: &RerankRequest,
+         response: Response,
+     ) -> anyhow::Result<Response> {
+-        let (_, response_body) = response.into_parts();
++        let (response_parts, response_body) = response.into_parts();
+         let body_bytes = to_bytes(response_body, usize::MAX).await?;
+         let rerank_results = serde_json::from_slice::<Vec<RerankResult>>(&body_bytes)?;
+         let mut rerank_response =
+@@ -666,7 +701,13 @@ impl Router {
+         if !req.return_documents {
+             rerank_response.drop_documents();
+         }
+-        Ok(Json(rerank_response).into_response())
++        let mut response = Json(rerank_response).into_response();
++        for header_name in [HEADER_X_SMG_WORKER_ID, HEADER_X_SMG_WORKER_URL] {
++            if let Some(value) = response_parts.headers.get(header_name) {
++                response.headers_mut().insert(header_name, value.clone());
++            }
++        }
++        Ok(response)
+     }
+ }
+ 
+@@ -923,4 +964,39 @@ mod tests {
+         let worker = router.worker_registry.get_by_url(&url).unwrap();
+         assert!(worker.is_healthy());
+     }
++
++    #[test]
++    fn test_attach_worker_identity_uses_authoritative_values() {
++        let router = create_test_regular_router();
++        let worker = router.worker_registry.get_all()[0].clone();
++        let worker_id = router
++            .worker_registry
++            .get_id_by_url(worker.url())
++            .expect("registered worker must have an ID");
++        let mut response = Response::new(Body::empty());
++
++        Router::attach_worker_identity(&mut response, worker.url(), Some(&worker_id));
++
++        assert_eq!(
++            response.headers().get(HEADER_X_SMG_WORKER_URL).unwrap(),
++            worker.url()
++        );
++        assert_eq!(
++            response.headers().get(HEADER_X_SMG_WORKER_ID).unwrap(),
++            worker_id.as_str()
++        );
++    }
++
++    #[test]
++    fn test_attach_worker_identity_does_not_invent_missing_id() {
++        let mut response = Response::new(Body::empty());
++
++        Router::attach_worker_identity(&mut response, "http://worker:8080", None);
++
++        assert_eq!(
++            response.headers().get(HEADER_X_SMG_WORKER_URL).unwrap(),
++            "http://worker:8080"
++        );
++        assert!(response.headers().get(HEADER_X_SMG_WORKER_ID).is_none());
++    }
+ }
+diff --git a/sgl-model-gateway/tests/routing/load_balancing_test.rs b/sgl-model-gateway/tests/routing/load_balancing_test.rs
+index 644c199ee..eaac4d0f4 100644
+--- a/sgl-model-gateway/tests/routing/load_balancing_test.rs
++++ b/sgl-model-gateway/tests/routing/load_balancing_test.rs
+@@ -100,6 +100,22 @@ mod round_robin_tests {
+             StatusCode::OK,
+             "Request should succeed via retry on healthy worker"
+         );
++        assert_eq!(
++            resp.headers()
++                .get("x-smg-worker-url")
++                .expect("successful retry must identify its serving worker"),
++            "http://127.0.0.1:19005"
++        );
++        let selected_worker_id = resp
++            .headers()
++            .get("x-smg-worker-id")
++            .expect("registered serving worker must expose its stable ID")
++            .to_str()
++            .unwrap();
++        assert!(
++            uuid::Uuid::parse_str(selected_worker_id).is_ok(),
++            "worker ID must be the registry UUID, got {selected_worker_id}"
++        );
+ 
+         ctx.shutdown().await;
+     }

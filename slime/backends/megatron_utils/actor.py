@@ -88,6 +88,12 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if is_megatron_main_rank():
             init_tracking(args, primary=False, role=role)
+        # Non-main Megatron ranks skip primary tracking backends (e.g. WandB), so attach
+        # secondary Insight clients explicitly to record per-rank phase spans on the timeline.
+        elif getattr(args, "use_insight", False):
+            from venus_insight.integrations.slime import init_insight
+
+            init_insight(args, primary=False, role=role)
 
         self.prof = TrainProfiler(args)
 
@@ -155,7 +161,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.model,
             weights_getter=lambda: self.weights_backuper.get("actor"),
             model_name=type(self.hf_config).__name__.lower() if self.args.model_name is None else self.args.model_name,
-            quantization_config=getattr(self.hf_config, "quantization_config", None),
+            quantization_config=self._rollout_quantization_config(),
         )
 
         # empty cache after initialization
@@ -273,6 +279,12 @@ class MegatronTrainRayActor(TrainRayActor):
                     strict=False,
                 )
             ]
+        # Transfer and context-parallel slice any strategy-specific OPD tensors (such as
+        # teacher top-k indices/log-probs) onto the local actor GPU before microbatching.
+        if getattr(self.args, "use_opd", False):
+            from venus.opd.hooks import prepare_actor_opd_aux
+
+            prepare_actor_opd_aux(self.args, rollout_data, torch.cuda.current_device(), slice_log_prob_with_cp)
         for key, dtype in (("rollout_topk_token_ids", torch.int32), ("rollout_topk_log_probs", torch.float32)):
             if key not in rollout_data:
                 continue
@@ -296,7 +308,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.restore(target_tag)
         self._active_model_tag = target_tag
 
-    def fill_routing_replay(self, data_iterator, num_microbatches, rollout_data):
+    def fill_routing_replay(self, data_iterator, num_microbatches, rollout_data, rollout_id: int = 0):
         if "rollout_routed_experts" not in rollout_data:
             raise ValueError(
                 "rollout_routed_experts is required in rollout_data when use_rollout_routing_replay is set."
@@ -374,10 +386,24 @@ class MegatronTrainRayActor(TrainRayActor):
             disk_prefetcher.start()
             RoutingReplay.register_lazy_resource(disk_prefetcher)
 
+        # Capture MoE routing-replay coverage and entropy stats before deleting the raw
+        # ``rollout_routed_experts`` tensor from ``rollout_data``.
+        if getattr(self.args, "use_insight", False):
+            from venus._insight import log_r3_routing
+
+            log_r3_routing(
+                self.args,
+                step=rollout_id,
+                rollout_routed_experts=rollout_data.get("rollout_routed_experts"),
+            )
         del rollout_data["rollout_routed_experts"]
 
         for iterator in data_iterator:
             iterator.reset()
+
+    def _rollout_quantization_config(self) -> dict | None:
+        """Override hook for ``venus.qat.actor.QATTrainRayActor`` to supply calibrated QAT scales."""
+        return getattr(self.hf_config, "quantization_config", None)
 
     def compute_log_prob(
         self,
@@ -454,7 +480,7 @@ class MegatronTrainRayActor(TrainRayActor):
         global_batch_sizes = rollout_data["global_batch_sizes"]
 
         if self.args.use_rollout_routing_replay:
-            self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
+            self.fill_routing_replay(data_iterator, num_microbatches, rollout_data, rollout_id=rollout_id)
 
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
@@ -537,6 +563,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.args,
                 rollout_data,
             )
+            # Log per-sample masked advantage statistics right after advantage computation
+            # so rollout diagnostics can pair reward, KL, and advantage distributions per step.
+            if getattr(self.args, "use_insight", False):
+                from venus_insight.integrations.slime import log_advantages
+
+                log_advantages(self.args, step=rollout_id, rollout_data=rollout_data, mpu=mpu)
 
             # Train
             if self.args.use_routing_replay:

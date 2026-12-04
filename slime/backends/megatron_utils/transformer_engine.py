@@ -71,10 +71,21 @@ def fake_int4_quantization_ste(weight, group_size):
     return quantized
 
 
+def _maybe_install_dense_int4_qat():
+    # Dense Transformer Engine linears do not pass through TEGroupedLinear._get_weight_tensors,
+    # so install the dense STE fake-INT4 hooks whenever INT4 fake-QAT is active. The installer
+    # is idempotent and preserves the TELinear.__init__ parallel_mode wrapper installed below.
+    if os.environ.get("OPEN_TRAINING_INT4_FAKE_QAT_FLAG", "0") == "1":
+        from venus.qat.dense_int4_qat import install_dense_int4_hooks
+
+        install_dense_int4_hooks(fake_int4_quantization_ste)
+
+
 def install_transformer_engine_extensions():
     from megatron.core.extensions.transformer_engine import TEGroupedLinear, TELinear
 
     if getattr(TELinear.__init__, "_slime_extensions", False):
+        _maybe_install_dense_int4_qat()
         return
 
     original_init = TELinear.__init__
@@ -93,15 +104,16 @@ def install_transformer_engine_extensions():
 
     original_weights = TEGroupedLinear._get_weight_tensors
     # Older slime Megatron patches already implement QAT inside this method.
-    if "fake_int4_quantization_ste" in original_weights.__code__.co_names:
-        return
+    if "fake_int4_quantization_ste" not in original_weights.__code__.co_names:
 
-    @wraps(original_weights)
-    def get_weight_tensors(self):
-        weights = original_weights(self)
-        if os.environ.get("OPEN_TRAINING_INT4_FAKE_QAT_FLAG", "0") == "1":
-            group_size = int(os.environ.get("OPEN_TRAINING_INT4_GROUP_SIZE", "128"))
-            weights = [fake_int4_quantization_ste(weight, group_size) for weight in weights]
-        return weights
+        @wraps(original_weights)
+        def get_weight_tensors(self):
+            weights = original_weights(self)
+            if os.environ.get("OPEN_TRAINING_INT4_FAKE_QAT_FLAG", "0") == "1":
+                group_size = int(os.environ.get("OPEN_TRAINING_INT4_GROUP_SIZE", "128"))
+                weights = [fake_int4_quantization_ste(weight, group_size) for weight in weights]
+            return weights
 
-    TEGroupedLinear._get_weight_tensors = get_weight_tensors
+        TEGroupedLinear._get_weight_tensors = get_weight_tensors
+
+    _maybe_install_dense_int4_qat()

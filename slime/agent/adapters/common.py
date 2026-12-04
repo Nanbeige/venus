@@ -212,6 +212,9 @@ class BaseAdapter:
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
         rollout_args: Any = None,
+        # Configurable aiohttp body cap: text-only sessions fit in 64 MiB, while
+        # multimodal agent turns carrying multiple base64 screenshots need a larger limit.
+        client_max_size: int = 64 * 1024 * 1024,
     ) -> None:
         self.tokenizer = tokenizer
         self.rollout_args = rollout_args
@@ -221,7 +224,7 @@ class BaseAdapter:
         self.store: dict[str, Any] = {}
         self.inflight: dict[str, set[asyncio.Task]] = {}
         self.closed: set[str] = set()
-        self.app = web.Application(client_max_size=64 * 1024 * 1024)
+        self.app = web.Application(client_max_size=client_max_size)
 
         # one manager shared across all sids; per-sid trees live inside it.
         # fork_threshold_tokens left None means the manager uses its own default.
@@ -291,9 +294,122 @@ class BaseAdapter:
             trace=trace,
         )
 
+    # Extension points for session lifecycle, generation, and recording subclasses
+    # (e.g. strict credential validation, bounded closed-session eviction, external
+    # model backends, and multimodal blob deduplication). Keeping these as overridable
+    # hooks lets subclasses layer recording/auth without coupling BaseAdapter to them;
+    # every default implementation preserves the original BaseAdapter behavior.
+    def _pre_auth_session_id(self, request: web.Request) -> str | None:
+        """Extract a header-carried session id before parsing the JSON request body.
+
+        Returning a session id lets ``_run_turn`` reject closed or unauthorized requests
+        before deserializing large request bodies, while returning ``None`` defers
+        resolution until after ``await request.json()`` for body-derived session ids.
+        """
+        del request
+        return None
+
+    def _refuse_session(self, sid: str) -> web.Response | None:
+        """Reject requests targeting closed or unauthorized sessions before work starts.
+
+        Subclasses enforcing strict session auth override this to return 401 for
+        unknown session ids and 410 for already-closed ones.
+        """
+        if sid in self.closed:  # session drained; refuse stragglers
+            self.logger.debug("[%s] sid=%s request after session closed", self.log_prefix, sid)
+            return web.Response(status=503, text="session closed")
+        return None
+
+    def _resolve_session(self, sid: str) -> Session | web.Response:
+        """Return the Session for ``sid``, or an error response if implicit creation is disabled.
+
+        By default sessions are created lazily on first request; strict-session
+        subclasses override this to reject any sid that was not explicitly opened.
+        """
+        return self.store.setdefault(sid, Session())
+
+    def _session_still_open(self, sid: str, session: Session) -> bool:
+        """Verify ``session`` is still the live entry for ``sid`` after generation completes.
+
+        A session may be closed or re-opened while ``await self._generate()`` is in
+        flight; subclasses check identity here to avoid replying to or recording stale turns.
+        """
+        del sid, session
+        return True
+
+    def _tombstone_session(self, sid: str) -> None:
+        """Mark ``sid`` as closed so late straggler requests are rejected.
+
+        Long-running servers can override this with a bounded LRU structure so the
+        tombstone table does not grow without limit over thousands of sessions.
+        """
+        self.closed.add(sid)
+
+    async def _generate(
+        self,
+        *,
+        request_id: str,
+        sid: str,
+        translated: list[dict],
+        tools_schema: list[dict] | None,
+        body: dict,
+        session: Session,
+        trace_target: Any,
+    ) -> tuple[Any, str, TurnRecord | None, int, int, dict[str, Any]]:
+        """Run tokenization, SGLang generation, and output parsing for one turn.
+
+        Factored out of ``_run_turn`` so subclasses backed by an external/API model can
+        consume ``translated`` messages directly without requiring a local tokenizer.
+        Keeping the ``agent_tokenize`` span here ensures local tokenization is only traced
+        (and executed) on the local SGLang path.
+        """
+        del request_id
+        tok = self.tokenizer
+        with trace_span(trace_target, "agent_tokenize", record_error=False) if trace_target else nullcontext():
+            prompt_ids = _session_prompt_ids(translated, tok, tools=tools_schema, session=session)
+        turn = await call_sglang_generate(prompt_ids, session, body, adapter=self, session_id=sid)
+        raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
+        parsed = parse_model_output(
+            raw_output,
+            tools_schema=tools_schema,
+            tool_parser_name=self.tool_parser,
+            reasoning_parser_name=self.reasoning_parser,
+        )
+        in_tok, out_tok = len(prompt_ids), len(turn.output_ids)
+        return (
+            parsed,
+            turn.finish_reason,
+            turn,
+            in_tok,
+            out_tok,
+            {"prompt_tokens": in_tok, "completion_tokens": out_tok},
+        )
+
+    def _on_turn_recorded(
+        self,
+        *,
+        sid: str,
+        request_id: str,
+        translated: list[dict],
+        tools_schema: list[dict] | None,
+        reply: Reply,
+        finish_reason: str,
+        usage: dict[str, Any],
+        turn: TurnRecord | None,
+        session: Session,
+    ) -> list[dict] | None:
+        """Hook invoked after the HTTP response is flushed, before recording to TrajectoryManager.
+
+        Subclasses can persist full turn records or deduplicate large inline media blobs
+        and return the normalized prompt messages to store (or ``None`` to skip recording
+        if the session was closed concurrently).
+        """
+        del sid, request_id, tools_schema, reply, finish_reason, usage, turn, session
+        return translated
+
     async def shutdown_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
         """Mark a sid closed and drain its in-flight turn tasks."""
-        self.closed.add(sid)
+        self._tombstone_session(sid)
         tasks = [t for t in self.inflight.pop(sid, ()) if not t.done()]
         if not tasks:
             return
@@ -391,18 +507,30 @@ class BaseAdapter:
         (sid resolution, closed/cap guards, inflight tracking, record_turn) is
         shared across protocols.
         """
+        # Reject closed or unauthorized header credentials before buffering and parsing
+        # potentially large JSON bodies; body-derived session ids are still validated below.
+        pre_sid = self._pre_auth_session_id(request)
+        if pre_sid is not None and (refused := self._refuse_session(pre_sid)) is not None:
+            return refused
         body = await request.json()
+        # Refuse closed/unauthorized sessions before preprocessing the body, and re-check
+        # afterward in case ``_preprocess_body`` resolves or rewrites the effective session id.
+        evidence_sid = self._session_id(request, body)
+        if (refused := self._refuse_session(evidence_sid)) is not None:
+            return refused
         self._preprocess_body(body)
         sid = self._session_id(request, body)
-        if sid in self.closed:  # session drained; refuse stragglers
-            self.logger.debug("[%s] sid=%s request after session closed", self.log_prefix, sid)
-            return web.Response(status=503, text="session closed")
+        if sid != evidence_sid and (refused := self._refuse_session(sid)) is not None:
+            return refused
         capped = self._check_turn_cap(sid)
         if capped is not None:
             return capped
 
-        tok = self.tokenizer
-        s = self.store.setdefault(sid, Session())
+        resolved = self._resolve_session(sid)
+        if isinstance(resolved, web.Response):
+            return resolved
+        s = resolved
+        request_id = uuid.uuid4().hex
         task = asyncio.current_task()
         self.inflight.setdefault(sid, set()).add(task)
         t0 = time.monotonic()
@@ -411,28 +539,26 @@ class BaseAdapter:
             # rollout trace explicitly rather than relying on contextvars.
             with trace_span(s.trace, "agent_model_turn", record_error=False) if s.trace else nullcontext():
                 target = bind_trace_carrier(s.trace.carrier) if s.trace else None
-                with trace_span(target, "agent_tokenize", record_error=False) if target else nullcontext():
-                    translated, tools_schema = self._translate(body)
-                    prompt_ids = _session_prompt_ids(
-                        translated,
-                        tok,
-                        tools=tools_schema,
-                        session=s,
-                    )
+                translated, tools_schema = self._translate(body)
+                parsed, finish_reason, turn, in_tok, out_tok, usage = await self._generate(
+                    request_id=request_id,
+                    sid=sid,
+                    translated=translated,
+                    tools_schema=tools_schema,
+                    body=body,
+                    session=s,
+                    trace_target=target,
+                )
 
-                turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
+            # If the session was closed or replaced while generation was in flight, drop
+            # the completion instead of writing it to a stale trajectory.
+            if not self._session_still_open(sid, s):
+                return self._refuse_session(sid) or web.Response(status=410, text="session closed")
 
-            raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
-            parsed = parse_model_output(
-                raw_output,
-                tools_schema=tools_schema,
-                tool_parser_name=self.tool_parser,
-                reasoning_parser_name=self.reasoning_parser,
-            )
-            reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
-            turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
+            reply = self._build_reply(parsed, finish_reason, translated, tools_schema)
+            if turn is not None:
+                turn = dataclasses.replace(turn, ill_formed=getattr(parsed, "ill_formed", False))
 
-            in_tok, out_tok = len(prompt_ids), len(turn.output_ids)
             stream = body.get("stream") is True or "text/event-stream" in request.headers.get("Accept", "")
 
             # Flush the response before recording the trajectory: a client that
@@ -452,24 +578,36 @@ class BaseAdapter:
                     raise
                 return web.Response(status=499, text="client disconnected")
 
-            self._run_debug_callback(
-                sid,
-                translated,
-                tools_schema,
-                reply.manager_message,
-                turn,
-            )
-
-            self.manager.record_turn(
-                sid,
+            # Allow recording subclasses to persist turn artifacts and deduplicate inline
+            # media payloads before the messages are inserted into the trajectory tree.
+            recorded_messages = self._on_turn_recorded(
+                sid=sid,
+                request_id=request_id,
+                translated=translated,
+                tools_schema=tools_schema,
+                reply=reply,
+                finish_reason=finish_reason,
+                usage=usage,
                 turn=turn,
-                prompt_messages=translated,
-                response_message=reply.manager_message,
-                metadata={"sid": sid},
+                session=s,
             )
-            s.prompt_prefixes.append(
-                PromptPrefix(copy.deepcopy(translated + [reply.manager_message]), copy.deepcopy(tools_schema), turn)
-            )
+            if recorded_messages is None:
+                return response
+
+            if turn is not None:
+                self._run_debug_callback(sid, translated, tools_schema, reply.manager_message, turn)
+                self.manager.record_turn(
+                    sid,
+                    turn=turn,
+                    prompt_messages=recorded_messages,
+                    response_message=reply.manager_message,
+                    metadata={"sid": sid, "turn_id": request_id},
+                )
+                s.prompt_prefixes.append(
+                    PromptPrefix(
+                        copy.deepcopy(recorded_messages + [reply.manager_message]), copy.deepcopy(tools_schema), turn
+                    )
+                )
             return response
         finally:
             self.inflight.get(sid, set()).discard(task)

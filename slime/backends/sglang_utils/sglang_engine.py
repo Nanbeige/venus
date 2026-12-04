@@ -114,10 +114,13 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
         "Authorization": f"Bearer {api_key}",
     }
 
+    # QDQ serving models receive their calibrated quantizer scales on the first weight sync,
+    # so readiness checks probe /health instead of running a pre-sync /health_generate.
+    endpoint = "/health" if os.environ.get("VENUS_QAT_FORMAT") in ("nvfp4", "fp8") else "/health_generate"
     with requests.Session() as session:
         while True:
             try:
-                response = session.get(f"{base_url}/health_generate", headers=headers, timeout=5)
+                response = session.get(f"{base_url}{endpoint}", headers=headers, timeout=5)
                 if response.status_code == 200:
                     break
             except requests.RequestException:
@@ -215,6 +218,13 @@ class SGLangEngine(RayActor):
         self._register_to_router(expect_server_args)
 
     def _init_normal(self, server_args_dict):
+        # Register the external QDQ model package in the subprocess environment so SGLang
+        # loads quantized Qwen3/Qwen3.5 architectures matching the online QAT actor format.
+        if getattr(self.args, "qat_format", None) in ("nvfp4", "fp8") and not getattr(
+            self.args, "debug_train_only", False
+        ):
+            os.environ.setdefault("VENUS_QAT_FORMAT", str(self.args.qat_format))
+            os.environ.setdefault("SGLANG_EXTERNAL_MODEL_PACKAGE", "venus.qat.sglang_models")
         server_args_dict["json_model_override_args"] = sglang_model_config_overrides(
             server_args_dict["model_path"], server_args_dict.get("json_model_override_args", "{}")
         )

@@ -14,6 +14,14 @@ from slime.utils.types import RolloutBatch
 
 logger = logging.getLogger(__name__)
 
+# Paired numerator/denominator metrics whose terms must be summed across microbatches
+# and DP*CP ranks before dividing to produce exact token-weighted region means.
+RATIO_METRICS: dict[str, tuple[str, str]] = {
+    "qad_kl_head_prompt": ("qad_kl_head_prompt_numerator", "qad_kl_head_prompt_count"),
+    "qad_kl_tail_prompt": ("qad_kl_tail_prompt_numerator", "qad_kl_tail_prompt_count"),
+    "qad_kl_response": ("qad_kl_response_numerator", "qad_kl_response_count"),
+}
+
 
 def reduce_train_step_metrics(
     losses_reduced: list[dict],
@@ -56,7 +64,16 @@ def reduce_train_step_metrics(
     else:
         num_samples_or_tokens = step_global_batch_size
         cp_factor = 1
-    return {key: value * cp_factor / num_samples_or_tokens for key, value in zip(keys, values[1:], strict=False)}
+    raw = dict(zip(keys, values[1:], strict=False))
+    reduced = {key: value * cp_factor / num_samples_or_tokens for key, value in raw.items()}
+    for metric_name, (numerator_key, denominator_key) in RATIO_METRICS.items():
+        if numerator_key in raw and denominator_key in raw:
+            reduced.pop(numerator_key, None)
+            reduced.pop(denominator_key, None)
+            denominator = raw[denominator_key]
+            if denominator > 0:
+                reduced[metric_name] = raw[numerator_key] / denominator
+    return reduced
 
 
 def rollout_log_metric_contribution(
@@ -177,7 +194,10 @@ def log_rollout_data(
             "micro_batch_indices",
             "source_names",
             "local_raw_reward",
+            "metadata",
+            "opd_outlier_mask",
         }
+        ignored_prefixes = ("opd_aux_", "teacher_topk_", "opd_trust_")
         per_rollout_mean_keys = {
             "log_probs",
             "ref_log_probs",
@@ -190,7 +210,7 @@ def log_rollout_data(
         }
 
         for key, value in rollout_data.items():
-            if key in ignored_keys:
+            if key in ignored_keys or key.startswith(ignored_prefixes):
                 continue
             if isinstance(value, (list, tuple)):
                 count = len(value)
@@ -211,7 +231,10 @@ def log_rollout_data(
                         )
                         log_dict[key] = (sum_value, count)
                         continue
-                    per_rank_sum = tensor.mean() * cp_size * count
+                    # Per-sample OPD summaries are already replicated scalars on every
+                    # CP rank rather than CP-sharded sums, so avoid multiplying by cp_size.
+                    scale = 1 if key.startswith("opd/") else cp_size
+                    per_rank_sum = tensor.float().mean() * scale * count
                     sum_value = per_rank_sum.item()
                 else:
                     sum_value = sum(value)

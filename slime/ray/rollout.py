@@ -134,6 +134,12 @@ class RolloutManager:
             ray.get(rollout_init_handles)
 
         init_tracking(args, primary=False)
+        # Register engine-to-GPU topology and start sidecar samplers once all rollout
+        # engines have initialized and exposed their HTTP ports.
+        if getattr(args, "use_insight", False):
+            from venus_insight.integrations.slime import on_rollout_manager_ready
+
+            on_rollout_manager_ready(args, self.server)
         self.rollout_engine_lock = (
             deployment.engine_lock
             if deployment is not None

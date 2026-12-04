@@ -542,6 +542,7 @@ def get_log_probs_and_entropy(
     non_loss_data: bool = True,
     top_p_token_ids: list[list[int]] | None = None,
     top_p_token_offsets: list[list[int]] | None = None,
+    response_only: bool = False,
 ) -> dict[str, list[torch.Tensor]]:
     """Compute per-token log-probabilities (and optionally entropy) on responses.
 
@@ -570,6 +571,33 @@ def get_log_probs_and_entropy(
     # Keep entropy metrics, but skip saving entropy-backward activations when
     # the entropy term cannot affect the loss.
     with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
+
+    # When --response-only-logits is enabled, the output-layer forward pre-hook has already
+    # narrowed logits to [1, sum(response_lengths), V] in sample order. Compute log-probs
+    # directly against the concatenated response targets instead of shifting the full sequence.
+    if response_only:
+        if top_p_token_ids is not None:
+            raise ValueError("Response-only logits do not support top-p replay")
+        targets = torch.cat(
+            [
+                tokens[total_length - response_length : total_length]
+                for tokens, total_length, response_length in zip(
+                    unconcat_tokens, total_lengths, response_lengths, strict=True
+                )
+            ]
+        ).to(device=device, dtype=torch.long)
+        log_probs, entropy = calculate_log_probs_and_entropy(
+            logits,
+            targets,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            chunk_size=chunk_size,
+        )
+        res = {"log_probs": list(log_probs.squeeze(-1).split(response_lengths))}
+        if with_entropy:
+            res["entropy"] = list(entropy.split(response_lengths))
+        return torch.empty((0,), device=device), res
 
     # --- build full shifted-token target tensor ---
     full_tokens = _build_shifted_tokens(T, device, unconcat_tokens, total_lengths, response_lengths, args.allgather_cp)
@@ -704,6 +732,14 @@ def apply_opd_kl_to_advantages(
 
     if student_log_probs is None:
         return
+
+    # Give pluggable OPD strategies (e.g. G-OPD/ExOPD, power, Uni-OPD, TrOPD) first chance
+    # to populate per-token rewards; fall back to the default vanilla KL path if unhandled.
+    if getattr(args, "use_opd", False):
+        from venus.opd.hooks import apply_venus_opd_token_rewards
+
+        if apply_venus_opd_token_rewards(args, rollout_data, advantages, student_log_probs):
+            return
 
     teacher_log_probs = rollout_data.get("teacher_log_probs")
     if teacher_log_probs is None:
@@ -1170,10 +1206,12 @@ def policy_loss_function(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         with_entropy=True,
+        response_only=batch.get("response_only_logits", False),
         **get_rollout_top_p_logprob_kwargs(args, batch),
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
+    sampled_log_probs = log_probs
     # Snapshot the per-sample policy log-probs for the train debug dump (no-op
     # unless capture is enabled). Must run before the torch.cat below rebinds
     # `log_probs` to a single concatenated tensor.
@@ -1338,6 +1376,52 @@ def policy_loss_function(
 
         loss = loss + args.kl_loss_coef * kl_loss
 
+    # Apply strategy-declared OPD policy-loss terms (such as top-k distribution matching
+    # or teacher-prefix forward KL) before detaching reported scalars so the total loss
+    # reflects any auxiliary distillation delta and logs strategy metrics cleanly.
+    opd_policy_metrics = {}
+    if getattr(args, "use_opd", False):
+        from venus.opd.hooks import apply_venus_opd_policy_loss
+
+        tp_group = mpu.get_tensor_model_parallel_group()
+        rollout_temperature = getattr(args, "rollout_temperature", 1.0)
+        chunk_size = args.log_probs_chunk_size
+
+        def _get_response_logits():
+            return [
+                rows
+                for rows, _ in get_responses(
+                    logits,
+                    args=args,
+                    unconcat_tokens=batch["unconcat_tokens"],
+                    total_lengths=total_lengths,
+                    response_lengths=response_lengths,
+                    apply_temperature=False,
+                )
+            ]
+
+        def _score_log_probs_at_ids(rows, token_ids):
+            return calculate_topk_log_probs(
+                rows,
+                token_ids.to(device=rows.device, dtype=torch.long),
+                tp_group,
+                chunk_size=chunk_size,
+                temperature=rollout_temperature,
+            )
+
+        opd_loss_delta, opd_policy_metrics = apply_venus_opd_policy_loss(
+            args,
+            batch,
+            logits,
+            sampled_log_probs,
+            sum_of_sample_mean,
+            get_response_logits=_get_response_logits,
+            score_log_probs_at_ids=_score_log_probs_at_ids,
+            tp_group=tp_group,
+        )
+        if opd_loss_delta is not None:
+            loss = loss + opd_loss_delta
+
     # make sure the gradient could backprop correctly.
     if log_probs.numel() == 0:
         loss += 0 * logits.sum()
@@ -1381,6 +1465,10 @@ def policy_loss_function(
     if batch.get("opd_reverse_kl"):
         opd_reverse_kl = torch.cat(batch["opd_reverse_kl"], dim=0)
         reported_loss["opd_reverse_kl"] = sum_of_sample_mean(opd_reverse_kl).clone().detach()
+    for metric_key, metric_value in opd_policy_metrics.items():
+        reported_loss[metric_key] = (
+            metric_value.clone().detach() if isinstance(metric_value, torch.Tensor) else metric_value
+        )
 
     return loss, reported_loss
 

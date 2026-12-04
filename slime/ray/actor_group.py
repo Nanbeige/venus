@@ -101,13 +101,23 @@ class RayTrainGroup:
         # We cannot do routing replay for critic.
         if self.args.use_routing_replay and self.role == "actor":
             env_vars["ENABLE_ROUTING_REPLAY"] = "1"
+        # Export the Dense INT4 fake-QAT environment flag into actor workers so
+        # TransformerEngine linear layers enable the STE fake-quantization path.
+        if getattr(self.args, "qat_format", None) == "int4" and self.role == "actor":
+            env_vars["OPEN_TRAINING_INT4_FAKE_QAT_FLAG"] = "1"
 
-        if self._actor_cls is None:
+        if self._actor_cls is not None:
+            actor_impl = self._actor_cls
+        # Use QATTrainRayActor for FP8/NVFP4 online QAT so calibrated scale configs are
+        # synced to rollout engines and recipe metadata is validated across checkpoints.
+        elif getattr(self.args, "qat_format", None) in ("nvfp4", "fp8") and self.role == "actor":
+            from venus.qat.actor import QATTrainRayActor
+
+            actor_impl = QATTrainRayActor
+        else:
             from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 
             actor_impl = MegatronTrainRayActor
-        else:
-            actor_impl = self._actor_cls
 
         actor_options = {
             "num_gpus": 1,
@@ -174,6 +184,13 @@ class RayTrainGroup:
             self.args.finetune = False
             self.args.no_load_optim = self.args.no_save_optim
             self.args.no_load_rng = False
+            if getattr(self.args, "qat_format", None) in ("nvfp4", "fp8"):
+                # Refresh QAT resume metadata after updating load/finetune flags so
+                # respawned actors restore calibrated quantizer scales from the newly
+                # saved checkpoint instead of re-calibrating over resumed weights.
+                from venus.qat.config import resume_state
+
+                self.args.qat_resume = resume_state(self.args)
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""

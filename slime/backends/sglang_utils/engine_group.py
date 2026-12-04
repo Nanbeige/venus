@@ -256,6 +256,9 @@ class ServerGroup:
             if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
             self.engine_urls[rank - self.rank_offset] = f"http://{host}:{address['port']}"
+        # Retain per-engine host/port/GPU bindings so optional observability backends can
+        # register engine topology and scrape per-engine Prometheus metrics.
+        self._insight_addr_and_ports = addr_and_ports
         init_handles = [
             engine.init.remote(
                 **(addr_and_ports[rank]),

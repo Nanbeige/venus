@@ -1,4 +1,5 @@
 import logging
+import sys
 import threading
 
 import ray
@@ -151,4 +152,16 @@ class RolloutHealthMonitor:
                     # Both HTTP failures and unresponsive/dead actor RPCs retire
                     # the engine; HTTP timeout alone cannot detect a wedged actor.
                     logger.error("Health check failed for engine %s: %s", rollout_engine_id, error)
+                    # Emit an engine_fault marker on the timeline (via zero-import sys.modules
+                    # check) before retiring the unhealthy engine so crashes are visible in postmortem.
+                    # Isolate telemetry errors so retiring the unhealthy engine always executes.
+                    if (insight := sys.modules.get("venus_insight.integrations.slime.runtime")) is not None:
+                        try:
+                            insight.log_engine_event(
+                                "engine_fault", resource_id=f"engine:{rollout_engine_id}", detail=str(error)
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Failed to emit engine_fault telemetry for engine %s", rollout_engine_id, exc_info=True
+                            )
                     self._server_group.retire_engine(rollout_engine_id, timeout=self._check_timeout)

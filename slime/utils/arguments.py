@@ -1287,7 +1287,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--opd-teacher-ckpt-step", type=int, default=None, help="The checkpoint step for OPD teacher model."
             )
-            return parser
+            # Register extended OPD strategy/signal flags alongside the base OPD arguments.
+            from venus.opd.arguments import add_venus_opd_arguments
+
+            return add_venus_opd_arguments(parser)
 
         # wandb
         def add_wandb_arguments(parser):
@@ -1373,6 +1376,40 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument("--tb-experiment-name", type=str, default=None)
 
+            return parser
+
+        # venus-insight (optional standalone plugin)
+        def add_insight_arguments(parser):
+            parser.add_argument(
+                "--use-insight",
+                action="store_true",
+                default=False,
+                help="Enable standalone venus-insight plugin.",
+            )
+            parser.add_argument(
+                "--insight-dir",
+                type=str,
+                default=None,
+                help="Root directory for Venus Insight runs.",
+            )
+            parser.add_argument(
+                "--insight-run-name",
+                type=str,
+                default=None,
+                help="Run name recorded by Venus Insight.",
+            )
+            parser.add_argument(
+                "--insight-live-interval",
+                type=float,
+                default=5.0,
+                help="Seconds between live/head.parquet snapshots (0 disables).",
+            )
+            parser.add_argument(
+                "--insight-enable-samplers",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="Enable GPU/CPU sidecar samplers.",
+            )
             return parser
 
         # debug
@@ -1685,8 +1722,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_eval_arguments(parser)
         parser = add_algo_arguments(parser)
         parser = add_on_policy_distillation_arguments(parser)
+        # Register online QAT/QAD and --response-only-logits memory-saving arguments.
+        from venus.qat.arguments import add_venus_qat_arguments
+
+        parser = add_venus_qat_arguments(parser)
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)
+        parser = add_insight_arguments(parser)
         parser = add_debug_arguments(parser)
         parser = add_network_arguments(parser)
         parser = add_reward_model_arguments(parser)
@@ -2216,6 +2258,18 @@ def slime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    # Validate optional extended OPD and QAT flag combinations up front so invalid
+    # configs fail fast before spawning distributed Ray actors.
+    if getattr(args, "use_opd", False):
+        from venus.opd.arguments import validate_venus_opd_args
+
+        validate_venus_opd_args(args)
+
+    if getattr(args, "qat_format", None) is not None or getattr(args, "response_only_logits", False):
+        from venus.qat.arguments import validate_venus_qat_args
+
+        validate_venus_qat_args(args)
 
     if args.eval_max_context_len is None:
         logger.info(

@@ -168,6 +168,10 @@ def load_model_hf_weights(
     reader = SafetensorReader(path)
     with torch.no_grad():
         for name, parameter in named_params_and_buffers(args, model):
+            # Quantizer amax/scale buffers are created by QAT model wrapping and calibrated
+            # separately; they do not exist in base HF safetensors checkpoints.
+            if "_quantizer." in name:
+                continue
             # Router._load_from_state_dict normally restores this buffer to
             # FP32 before copying. Direct HF loading bypasses that hook; a
             # model-wide BF16 cast must not quantize the routing correction.

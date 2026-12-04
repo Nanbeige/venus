@@ -217,16 +217,30 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             headers = {"X-SMG-Routing-Key": sample.session_id}
 
     with trace_span(sample, "sglang_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
-        output = await post(
-            url,
-            payload,
-            headers=headers,
-            score_centering_top_k=(
-                (0 if args.rollout_top_p < 1 else args.score_centering_top_k)
-                if getattr(args, "use_score_centering", False)
-                else None
-            ),
+        sc_top_k = (
+            (0 if args.rollout_top_p < 1 else args.score_centering_top_k)
+            if getattr(args, "use_score_centering", False)
+            else None
         )
+        # Wrap the SGLang /generate POST when --use-insight is active to capture paired
+        # gen_start/gen_end spans, TTFT, and target worker identity from response headers.
+        if getattr(args, "use_insight", False):
+            from venus_insight.integrations.slime import traced_post
+
+            async def _post_with_sc(u, p, headers=None, **kw):
+                return await post(u, p, headers=headers, score_centering_top_k=sc_top_k, **kw)
+
+            output = await traced_post(
+                args=args,
+                sample=sample,
+                url=url,
+                payload=payload,
+                headers=headers,
+                prompt_len=len(prompt_ids),
+                post_fn=_post_with_sc,
+            )
+        else:
+            output = await post(url, payload, headers=headers, score_centering_top_k=sc_top_k)
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
 
     if "routed_experts_start_len" in payload:
@@ -610,6 +624,19 @@ async def generate_rollout_async(
     else:
         output = await asyncio.to_thread(
             finalize_rollout_groups, args, rollout_id, data, metric_gatherer.collect(), controller=controller
+        )
+    # Record rollout buffer funnel statistics (kept, dropped, aborted counts and weight
+    # version staleness) right after rollout groups are finalized.
+    if getattr(args, "use_insight", False):
+        from venus_insight.integrations.slime import log_buffer_filter
+
+        log_buffer_filter(
+            args,
+            rollout_id=rollout_id,
+            kept=len(data),
+            aborted=len(aborted_samples),
+            metrics=output.metrics,
+            samples=data,
         )
     return output, aborted_samples
 

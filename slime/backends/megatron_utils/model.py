@@ -35,7 +35,7 @@ from slime.utils.memory_utils import clear_memory
 from .arguments import use_gloo_process_groups
 from .checkpoint import load_checkpoint, save_checkpoint
 from .data import DataIterator, get_batch
-from .loss import ROLLOUT_TOP_P_TOKEN_KEYS, get_rollout_top_p_logprob_kwargs, loss_function
+from .loss import ROLLOUT_TOP_P_TOKEN_KEYS, get_log_probs_and_entropy, get_rollout_top_p_logprob_kwargs, loss_function
 from .model_provider import get_model_provider_func
 from .stateless_adam import StatelessAdam
 
@@ -307,6 +307,12 @@ def setup_model_and_optimizer(
     assert args.load is not None or args.pretrained_checkpoint is not None
 
     model = get_model(get_model_provider_func(args, role), ModelType.encoder_or_decoder)
+    # Register the output-layer forward pre-hook once per model chunk so long prompts do
+    # not materialize unused [prompt_len, vocab_size] logits and gradients in activation memory.
+    if getattr(args, "response_only_logits", False):
+        from venus.qat import response_logits
+
+        response_logits.install(model)
 
     if args.num_rollout == 0:
         args.no_load_optim = True
@@ -455,7 +461,17 @@ def forward_only(
         }
         if batch["multimodal_train_inputs"] is not None:
             forward_kwargs.update(batch["multimodal_train_inputs"])
-        output_tensor = model(**forward_kwargs)
+        # Restrict LM-head projection to response-predictor positions during log-prob evaluation
+        # to cut peak logit memory on long-prompt batches.
+        response_only = getattr(args, "response_only_logits", False) and f is get_log_probs_and_entropy
+        context = nullcontext()
+        if response_only:
+            from venus.qat import response_logits
+
+            positions = response_logits.predictor_positions(total_lengths, response_lengths, tokens.device)
+            context = response_logits.only_positions(model, positions)
+        with context:
+            output_tensor = model(**forward_kwargs)
 
         output_kwargs = {
             "args": args,
@@ -464,6 +480,8 @@ def forward_only(
             "response_lengths": response_lengths,
             "with_entropy": args.use_rollout_entropy,
         }
+        if response_only:
+            output_kwargs["response_only"] = True
         if use_rollout_top_p_replay:
             output_kwargs.update(get_rollout_top_p_logprob_kwargs(args, batch))
 
@@ -582,6 +600,17 @@ def train_one_step(
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
         custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
+    # Query the active OPD strategy or offline teacher-KD loss for extra per-sample keys
+    # (such as teacher top-k tensors or auxiliary fields) that must be unpacked into each
+    # training microbatch alongside standard rollout fields.
+    opd_keys: list[str] = []
+    if getattr(args, "use_opd", False) or (
+        getattr(args, "custom_loss_function_path", None) == "venus.opd.recipes.teacher_kd.forward_kl_loss"
+    ):
+        from venus.opd.hooks import opd_extra_batch_keys
+
+        opd_keys = opd_extra_batch_keys(args)
+
     def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
         torch.Tensor,
         Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]],
@@ -620,7 +649,9 @@ def train_one_step(
                     "rollout_topk_log_probs",
                     "rollout_top_p_log_probs",
                     "teacher_log_probs",
+                    *opd_keys,
                     "rollout_mask_sums",
+                    "metadata",
                     # Only present when dumping train debug data; lets the loss
                     # snapshot each sample's log_probs keyed by rollout position.
                     *(["partition"] if args.save_debug_train_data is not None else []),
@@ -661,7 +692,27 @@ def train_one_step(
             if args.enable_mtp_training:
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
 
-            output_tensor = model(**forward_kwargs)
+            # Narrow the LM head to response-predictor positions for policy_loss, or to
+            # loss-masked positions for the QAT distillation loss, so prompt logits and their
+            # backward buffers are not allocated. Other custom losses keep full logits by default.
+            context = nullcontext()
+            is_qat_distill = (
+                args.loss_type == "custom_loss"
+                and getattr(args, "custom_loss_function_path", None) == "venus.qat.loss.distill_loss"
+            )
+            if getattr(args, "response_only_logits", False) and (args.loss_type == "policy_loss" or is_qat_distill):
+                from venus.qat import response_logits
+
+                positions = response_logits.predictor_positions(
+                    batch["total_lengths"],
+                    batch["response_lengths"],
+                    batch["tokens"].device,
+                    masks=batch["loss_masks"] if is_qat_distill else None,
+                )
+                context = response_logits.only_positions(model, positions)
+                batch["response_only_logits"] = True
+            with context:
+                output_tensor = model(**forward_kwargs)
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
@@ -1069,6 +1120,12 @@ def initialize_model_and_optimizer(
         _reinitialize_critic_output_layer(args, model)
         if (args.fp16 or args.bf16) and optimizer is not None:
             optimizer.reload_model_params()
+    # Apply QAT calibration/recipe state restoration on the actor after weights are loaded,
+    # ensuring quantizer scales match the resumed iteration.
+    if getattr(args, "qat_format", None) in ("nvfp4", "fp8") and role == "actor":
+        from venus.qat.runtime import prepare_model
+
+        prepare_model(args, model)
     clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration

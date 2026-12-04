@@ -186,7 +186,16 @@ class _ShardedHTTPTransport(httpx.AsyncBaseTransport):
         await asyncio.gather(*(transport.aclose() for transport in self._transports))
 
 
-async def _post(client, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+async def _post(
+    client,
+    url,
+    payload,
+    max_retries=60,
+    headers=None,
+    timeout=None,
+    score_centering_top_k=None,
+    return_headers: bool = False,
+):
     retry_count = 0
     while retry_count < max_retries:
         response = None
@@ -196,6 +205,9 @@ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None
                 request_kwargs["timeout"] = timeout
             response = await client.post(url, **request_kwargs)
             response.raise_for_status()
+            # Optionally return HTTP response headers alongside the parsed payload so callers
+            # (such as rollout tracing) can read worker-routing headers without changing default return shape.
+            resp_headers = dict(response.headers) if return_headers else None
             content = await response.aread()
             try:
                 if score_centering_top_k is not None:
@@ -227,6 +239,8 @@ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None
                 await response.aclose()
         break
 
+    if return_headers:
+        return output, (resp_headers or {})
     return output
 
 
@@ -294,7 +308,16 @@ def _init_ray_distributed_post(args):
                 trust_env=False,  # internal SGLang comm only — never route through system proxy
             )
 
-        async def do_post(self, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+        async def do_post(
+            self,
+            url,
+            payload,
+            max_retries=60,
+            headers=None,
+            timeout=None,
+            score_centering_top_k=None,
+            return_headers: bool = False,
+        ):
             return await _post(
                 self._client,
                 url,
@@ -303,6 +326,7 @@ def _init_ray_distributed_post(args):
                 headers=headers,
                 timeout=timeout,
                 score_centering_top_k=score_centering_top_k,
+                return_headers=return_headers,
             )
 
     # Create actors per node
@@ -328,7 +352,9 @@ def _init_ray_distributed_post(args):
     _post_actors = created
 
 
-async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+async def post(
+    url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None, return_headers: bool = False
+):
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         try:
@@ -347,6 +373,7 @@ async def post(url, payload, max_retries=60, headers=None, timeout=None, score_c
                     headers=headers,
                     timeout=timeout,
                     score_centering_top_k=score_centering_top_k,
+                    return_headers=return_headers,
                 )
                 return await obj_ref
         except Exception as e:
@@ -361,6 +388,7 @@ async def post(url, payload, max_retries=60, headers=None, timeout=None, score_c
         headers=headers,
         timeout=timeout,
         score_centering_top_k=score_centering_top_k,
+        return_headers=return_headers,
     )
 
 
