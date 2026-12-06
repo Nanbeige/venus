@@ -1,0 +1,54 @@
+# Venus config example: modular On-Policy Distillation (G-OPD / ExOPD) with GRPO + Venus Insight.
+#   python3 -m venus.config validate examples/venus_opd_grpo.yaml
+
+task:
+  dataset:
+    path: /data/math_prompts.jsonl
+  sampling:
+    max_response_len: 2048
+    temperature: 1.0
+  reward:
+    type: math
+
+models:
+  actor:
+    checkpoint: /models/Qwen3-4B
+  teacher:
+    checkpoint: /models/Qwen3-32B
+
+runtime:
+  working_dir: .
+
+algorithm:
+  mode: sync
+  rollout:
+    batch_size: 32
+    n_samples_per_prompt: 8
+    num_rollout: 100
+  update:
+    global_batch_size: 256
+  optimizer:
+    lr: 1.0e-6
+  advantage:
+    estimator: grpo
+  train_backend:
+    tp: 2
+    pp: 1
+    cp: 1
+  arguments:
+    use-opd: true
+    opd-type: megatron
+    opd-objective: gopd
+    opd-signal-source: online_teacher
+    opd-kl-coef: 1.0
+    opd-reward-clip: 5.0
+
+deployment:
+  output_dir: ./out/opd-gopd-demo
+  resources:
+    num_nodes: 1
+    gpus_per_node: 4
+  insight:
+    enabled: true
+    run_name: qwen3-4b-gopd
+    live_interval: 5.0
