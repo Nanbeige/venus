@@ -1,0 +1,56 @@
+# Venus config example: E2B cloud sandbox + Claude Code harness + Venus Insight.
+# Requires E2B_API_KEY in the runtime environment.
+#   python3 -m venus.config validate examples/venus_e2b_claude_code.yaml
+
+task:
+  dataset:
+    path: /data/swe_tasks.jsonl
+  sampling:
+    max_response_len: 8192
+    temperature: 1.0
+  reward:
+    type: remote_rm
+
+harness:
+  name: claude-code
+  workdir: /workspace
+  seed: 42
+  sandbox:
+    backend: e2b
+    image: base
+    timeout_sec: 1200
+
+models:
+  actor:
+    checkpoint: /models/Qwen3-8B
+
+runtime:
+  working_dir: .
+  timeout_seconds: 7200
+
+algorithm:
+  mode: async
+  rollout:
+    batch_size: 16
+    n_samples_per_prompt: 4
+    num_rollout: 50
+  update:
+    global_batch_size: 64
+  optimizer:
+    lr: 1.0e-6
+  advantage:
+    estimator: grpo
+  train_backend:
+    tp: 2
+    pp: 1
+    cp: 1
+
+deployment:
+  output_dir: ./out/e2b-claude-code
+  resources:
+    num_nodes: 1
+    gpus_per_node: 4
+  insight:
+    enabled: true
+    run_name: qwen3-8b-e2b-claude-code
+    live_interval: 5.0

@@ -1,0 +1,68 @@
+# Venus config example: TCloud Sandbox with offline network policy in an offline cluster.
+# Validate & preview compiled env/argv:
+#   python3 -m venus.config validate examples/venus_tcloud_offline.yaml
+
+task:
+  dataset:
+    path: /data/tasks.jsonl
+  sampling:
+    max_response_len: 4096
+    temperature: 1.0
+  reward:
+    type: math
+
+harness:
+  name: codex
+  workdir: /workspace
+  seed: 42
+  sandbox:
+    backend: tcloud
+    image: registry.example.com/venus/python:3.12.9
+    timeout_sec: 1800
+    ready_timeout_sec: 300
+    labels:
+      cluster: cluster-a
+    resources:
+      cpu: 2
+      memory: 4
+      disk: 10
+    network_policy:
+      mode: offline
+      # Allow internal adapter subnets while blocking external egress:
+      allow_cidrs:
+        - 10.0.0.0/8
+      block_code: 503
+      block_body: "Network disabled"
+
+models:
+  actor:
+    checkpoint: /models/Qwen3-8B
+
+runtime:
+  working_dir: .
+  timeout_seconds: 3600
+
+algorithm:
+  mode: sync
+  rollout:
+    batch_size: 8
+    n_samples_per_prompt: 4
+    num_rollout: 10
+  update:
+    global_batch_size: 32
+  optimizer:
+    lr: 1.0e-6
+  advantage:
+    estimator: grpo
+  train_backend:
+    tp: 1
+    pp: 1
+    cp: 1
+
+deployment:
+  output_dir: ./out/offline-demo
+  resources:
+    num_nodes: 1
+    gpus_per_node: 1
+  insight:
+    enabled: false

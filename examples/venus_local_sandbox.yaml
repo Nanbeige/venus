@@ -1,0 +1,55 @@
+# Venus config example: local subprocess sandbox + Codex harness + Venus Insight.
+# Validate & print compiled Slime command:
+#   python3 -m venus.config validate examples/venus_local_sandbox.yaml
+
+task:
+  dataset:
+    path: /data/tasks.jsonl
+  sampling:
+    max_response_len: 4096
+    temperature: 1.0
+  reward:
+    type: math
+
+harness:
+  name: codex
+  workdir: /workspace
+  seed: 42
+  sandbox:
+    backend: local
+    timeout_sec: 600
+
+models:
+  actor:
+    checkpoint: /models/Qwen3-8B
+
+runtime:
+  working_dir: .
+  timeout_seconds: 3600
+
+algorithm:
+  mode: sync
+  rollout:
+    batch_size: 8
+    n_samples_per_prompt: 4
+    num_rollout: 10
+  update:
+    global_batch_size: 32
+  optimizer:
+    lr: 1.0e-6
+  advantage:
+    estimator: grpo
+  train_backend:
+    tp: 1
+    pp: 1
+    cp: 1
+
+deployment:
+  output_dir: ./out/local-sandbox-demo
+  resources:
+    num_nodes: 1
+    gpus_per_node: 1
+  insight:
+    enabled: true
+    run_name: qwen3-8b-local-codex
+    live_interval: 5.0
