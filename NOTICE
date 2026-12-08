@@ -1,0 +1,25 @@
+Venus (built on THUDM/slime)
+Copyright 2026 NBG Team
+
+This repository extends THUDM/slime (Apache License 2.0, upstream baseline commit
+79aa41a8) with the modular `venus/` package and thin integration hooks in `slime/`.
+Original `slime` source files and documentation remain copyrighted by their respective
+upstream authors under the Apache License, Version 2.0.
+
+Third-Party Adaptations
+-----------------------
+
+ROPD_official (Rubric-based On-policy Distillation)
+Copyright 2026 ROPD Authors
+https://github.com/Peregrine123/ROPD_official
+Licensed under the Apache License, Version 2.0.
+
+`venus/opd/recipes/ropd_prompts.py` contains modified prompt templates adapted from
+`prompts/rubricator.txt` and `prompts/verifier.txt` in `Peregrine123/ROPD_official`,
+accompanying "Rethinking Black-Box On-Policy Distillation: A Rubric-based Analysis"
+(Hong et al., 2026, https://arxiv.org/abs/2605.07396). Modifications include versioned
+JSON schema prefill, dynamic rubric item counts, blind-pool verifier framing, and JSON
+repair prompt helpers.
+
+For full academic citations and BibTeX entries for all On-Policy Distillation algorithms
+implemented in `venus/opd/`, see `venus/opd/README.md`.

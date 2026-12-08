@@ -1,5 +1,5 @@
-import sys
 import platform
+import sys
 
 from setuptools import find_packages, setup
 from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
@@ -28,21 +28,32 @@ class bdist_wheel(_bdist_wheel):
         return python_version, abi_tag, platform_tag
 
 
-# Setup configuration
 setup(
-    author="slime Team",
+    author="NBG Team (built on THUDM/slime)",
     name="slime",
-    version="0.4.0",
-    packages=find_packages(include=["slime*", "slime_plugins*"]),
+    version="0.4.0+venus",
+    description="Venus post-training extension stack built on THUDM/slime",
+    packages=find_packages(include=["slime*", "slime_plugins*", "venus*"]),
     include_package_data=True,
     install_requires=_fetch_requirements("requirements.txt"),
-    extras_require={},
+    extras_require={
+        "observability-deps": [
+            "duckdb>=1.2.0",
+            "pyarrow>=14.0.0",
+            "fastapi>=0.110.0",
+            "uvicorn>=0.27.0",
+            "pydantic>=2.6.0",
+        ],
+        "qat": ["nvidia-modelopt"],
+        "dev": ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "ruff>=0.6.0"],
+    },
     python_requires=">=3.10",
     classifiers=[
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Environment :: GPU :: NVIDIA CUDA",
+        "License :: OSI Approved :: Apache Software License",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: System :: Distributed Computing",
     ],

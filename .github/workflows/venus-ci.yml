@@ -1,0 +1,17 @@
+name: Venus CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  venus-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]" --no-deps && pip install aiohttp httpx pyyaml pytest pytest-asyncio ruff
+      - run: python3 tests/ci/run_venus_ci.py --tier cpu-host

@@ -166,9 +166,10 @@ RUN cd Megatron-LM && \
 # Custom base images can opt out of the SGLang patch stack.
 ARG ENABLE_SGLANG_PATCH=1
 COPY docker/patch/${PATCH_VERSION}/sglang*.patch /sgl-workspace/sglang/
+COPY docker/patch/venus/sglang-venus-observability.patch /sgl-workspace/sglang/
 RUN if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
   cd /sgl-workspace/sglang && \
-  for patch in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch; do \
+  for patch in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch sglang-venus-observability.patch; do \
     if [ ! -f "$patch" ]; then \
       if [ "$patch" = "sglang.patch" ]; then \
         echo "Required patch is missing: $patch" >&2; \
@@ -195,5 +196,11 @@ RUN if [ "$SLIME_COMMIT" != "local" ]; then \
       git -C /root/slime checkout "$SLIME_COMMIT"; \
     fi && pip install -e /root/slime --no-deps
 
+ARG INT4_QAT_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0;10.0;10.3"
 RUN cd /root/slime/slime/backends/megatron_utils/kernels/int4_qat && \
-    pip install . --no-build-isolation --no-deps
+    TORCH_CUDA_ARCH_LIST="${INT4_QAT_CUDA_ARCH_LIST}" pip install . --no-build-isolation --no-deps
+
+# Install core Venus Insight storage/query runtime deps; optionally install venus-insight from a repo URL/path
+ARG VENUS_INSIGHT_PIP_SPEC=""
+RUN pip install --no-cache-dir "duckdb>=1.2.0" "pyarrow>=14.0.0" "fastapi>=0.110.0" "uvicorn>=0.27.0" && \
+    if [ -n "${VENUS_INSIGHT_PIP_SPEC}" ]; then pip install --no-cache-dir "${VENUS_INSIGHT_PIP_SPEC}"; fi

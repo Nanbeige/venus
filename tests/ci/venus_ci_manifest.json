@@ -1,0 +1,196 @@
+{
+  "schema_version": 2,
+  "description": "Venus CI manifest (10 cases: 4 CPU + 5 GPU smokes + 1 live TCloud)",
+  "defaults": {
+    "image": "venus:v0.5.21-cu130",
+    "fallback_image": "slimerl/slime:v0.5.21-cu130",
+    "qwen25_model": "/models/Qwen2.5-0.5B-Instruct",
+    "qwen3_model": "/models/Qwen3-0.6B",
+    "qwen35_model": "/models/Qwen3.5-0.8B",
+    "gsm8k_train": "/data/gsm8k/train.parquet",
+    "gsm8k_test": "/data/gsm8k/test.parquet",
+    "venus_insight_src": "",
+    "megatron_dir": "",
+    "sglang_dir": "",
+    "default_queue": "gpu-default",
+    "hopper_queue": "gpu-hopper"
+  },
+  "cases": [
+    {
+      "id": "C1",
+      "name": "isolation-lint",
+      "tier": "cpu-host",
+      "gpus": 0,
+      "timeout_seconds": 180,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_venus_isolation.py",
+        "tests/test_venus_ci_manifest.py"
+      ],
+      "lint_targets": [
+        "venus",
+        "tests/test_venus_isolation.py",
+        "tests/test_venus_ci_manifest.py",
+        "tests/test_venus_config.py",
+        "tests/test_venus_agent_multimodal.py",
+        "tests/test_venus_sandbox_stability.py",
+        "tests/test_venus_harness_ecosystem.py",
+        "tests/test_venus_opd.py",
+        "tests/test_venus_qat.py",
+        "tests/test_venus_opd_qat_torch_contracts.py",
+        "tests/test_tcloud_network_policy.py",
+        "tests/test_tcloud_sandbox_harness.py",
+        "tests/test_insight_integration.py",
+        "tests/ci/venus_gpu_smoke.py",
+        "tests/ci/run_venus_ci.py"
+      ]
+    },
+    {
+      "id": "C2",
+      "name": "venus-core",
+      "tier": "cpu-host",
+      "gpus": 0,
+      "timeout_seconds": 300,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_venus_config.py",
+        "tests/test_venus_agent_multimodal.py",
+        "tests/test_venus_sandbox_stability.py",
+        "tests/test_venus_harness_ecosystem.py",
+        "tests/test_venus_opd.py",
+        "tests/test_venus_qat.py",
+        "tests/test_tcloud_network_policy.py",
+        "tests/test_tcloud_sandbox_harness.py",
+        "tests/test_insight_integration.py",
+        "tests/test_agent/test_system_packages.py"
+      ]
+    },
+    {
+      "id": "C3",
+      "name": "agent-contracts",
+      "tier": "cpu-torch",
+      "gpus": 0,
+      "timeout_seconds": 600,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_agent/test_adapters.py",
+        "tests/test_agent/test_harness.py",
+        "tests/test_agent/test_responses.py",
+        "tests/test_agent/test_prompt_continuity.py",
+        "tests/test_agent/test_token_contract.py",
+        "tests/test_agent/test_trajectory_manager_branching.py",
+        "tests/test_agent/test_system_packages.py",
+        "tests/test_venus_agent_multimodal.py"
+      ]
+    },
+    {
+      "id": "C4",
+      "name": "opd-qat-contracts",
+      "tier": "cpu-torch",
+      "gpus": 0,
+      "timeout_seconds": 600,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_te_resume_audit.py",
+        "tests/test_w4_embedding_export_targets.py",
+        "tests/test_venus_opd_qat_torch_contracts.py",
+        "tests/test_venus_opd.py"
+      ]
+    },
+    {
+      "id": "G0",
+      "name": "env-packaging-smoke",
+      "tier": "gpu",
+      "gpus": 1,
+      "gpu_type": "sm_80+",
+      "timeout_seconds": 900,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "env-packaging-smoke"
+      ]
+    },
+    {
+      "id": "G1",
+      "name": "core-rl-smoke",
+      "tier": "gpu",
+      "gpus": 2,
+      "gpu_type": "sm_90+",
+      "timeout_seconds": 2400,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "core-rl-smoke"
+      ]
+    },
+    {
+      "id": "G2",
+      "name": "rl-lifecycle-smoke",
+      "tier": "gpu",
+      "gpus": 2,
+      "gpu_type": "sm_90+",
+      "timeout_seconds": 2400,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "rl-lifecycle-smoke"
+      ]
+    },
+    {
+      "id": "G3",
+      "name": "opd-gpu-smoke",
+      "tier": "gpu",
+      "gpus": 2,
+      "gpu_type": "sm_90+",
+      "timeout_seconds": 1800,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "opd-gpu-smoke"
+      ]
+    },
+    {
+      "id": "G4",
+      "name": "qat-qad-gpu-smoke",
+      "tier": "gpu",
+      "gpus": 2,
+      "gpu_type": "sm_90+",
+      "timeout_seconds": 1800,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "qat-qad-gpu-smoke"
+      ]
+    },
+    {
+      "id": "L1",
+      "name": "tcloud-live-smoke",
+      "tier": "live",
+      "gpus": 0,
+      "timeout_seconds": 300,
+      "command": [
+        "python",
+        "tests/ci/venus_gpu_smoke.py",
+        "--case",
+        "tcloud-live-smoke"
+      ]
+    }
+  ]
+}
